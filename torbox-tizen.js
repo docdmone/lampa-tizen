@@ -8799,7 +8799,7 @@
       const PLUGIN_FLAG = "torbox_lampa_plugin_integrated_v2";
       if (window[PLUGIN_FLAG]) return;
       window[PLUGIN_FLAG] = true;
-      const VERSION = "51.2.14";
+      const VERSION = "51.2.15";
       const CONST = {
         CACHE_LIMIT: 128,
         CACHE_TTL_MS: 10 * 60 * 1e3,
@@ -8826,6 +8826,11 @@
       const PUBLIC_PARSERS = [
         // These are TorBox-compatible tracker indexer gateways frequently used by Lampa plugins.
         // If one is down, the next will be tried.
+        {
+          name: "JacRed",
+          url: "jac.red",
+          key: ""
+        },
         {
           name: "MaxVol",
           url: "jr.maxvol.pro",
