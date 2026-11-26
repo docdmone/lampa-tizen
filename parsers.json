@@ -1,0 +1,8 @@
+{
+  "comment": "Public Jackett-compatible parsers for the TorBox plugin. Edit this list to add or swap parsers without rebuilding the plugin. Order = priority. Plugin re-reads it every 6 hours.",
+  "parsers": [
+    { "name": "JacRed", "url": "jac.red" },
+    { "name": "MaxVol", "url": "jr.maxvol.pro" },
+    { "name": "Jacred.xyz", "url": "jacred.xyz" }
+  ]
+}

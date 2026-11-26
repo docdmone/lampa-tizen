@@ -8799,15 +8799,15 @@
       const PLUGIN_FLAG = "torbox_lampa_plugin_integrated_v2";
       if (window[PLUGIN_FLAG]) return;
       window[PLUGIN_FLAG] = true;
-      const VERSION = "51.2.15";
+      const VERSION = "51.3.0";
       const CONST = {
         CACHE_LIMIT: 128,
         CACHE_TTL_MS: 10 * 60 * 1e3,
         // 10 minutes
         TORBOX_API_TIMEOUT_MS: 20 * 1e3,
         // 20 seconds
-        PUBLIC_PARSER_TIMEOUT_MS: 5 * 1e3,
-        // 5 seconds
+        PUBLIC_PARSER_TIMEOUT_MS: 12 * 1e3,
+        // 12 seconds (big JSON on slow boxes)
         PARSER_COOLDOWN_MS: 15 * 60 * 1e3,
         // 15 minutes
         TRACKING_POLL_INTERVAL_MS: 10 * 1e3,
@@ -8842,6 +8842,9 @@
           key: ""
         }
       ];
+      // Parser list that can be updated without rebuilding the plugin (served from GitHub Pages).
+      const REMOTE_PARSERS_URL = "https://docdmone.github.io/lampa-tizen/parsers.json";
+      const REMOTE_PARSERS_TTL_MS = 6 * 60 * 60 * 1e3;
       const ICON = '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M3 7L12 2L21 7V17L12 22L3 17V7Z" stroke="currentColor" stroke-width="2"/><path d="M12 22V12" stroke="currentColor" stroke-width="2"/><path d="M21 7L12 12L3 7" stroke="currentColor" stroke-width="2"/></svg>';
       const safeStorage = (() => {
         try {
@@ -9570,6 +9573,100 @@
             statusCode
           };
         }
+        async function fetchJsonDirect(url, timeoutMs, outerSignal) {
+          const controller = new AbortController();
+          const t = setTimeout(() => controller.abort(), timeoutMs);
+          const onOuterAbort = () => controller.abort();
+          if (outerSignal) outerSignal.addEventListener("abort", onOuterAbort, {
+            once: true
+          });
+          try {
+            const res = await fetch(url, {
+              method: "GET",
+              credentials: "omit",
+              signal: controller.signal
+            });
+            if (!res.ok) throw {
+              type: "network",
+              status: res.status,
+              message: "HTTP ".concat(res.status)
+            };
+            const json = parseJsonSafe(await res.text());
+            if (!json) throw {
+              type: "api",
+              message: translate("torbox_error_bad_json")
+            };
+            return json;
+          } catch (e) {
+            if (e && e.name === "AbortError") {
+              if (outerSignal && outerSignal.aborted) throw e;
+              throw {
+                type: "network",
+                message: "timeout",
+                timeoutMs
+              };
+            }
+            if (e && e.type) throw e;
+            throw {
+              type: "network",
+              message: e && e.message ? e.message : "network"
+            };
+          } finally {
+            clearTimeout(t);
+            if (outerSignal) outerSignal.removeEventListener("abort", onOuterAbort);
+          }
+        }
+        const RemoteParsers = /* @__PURE__ */ (() => {
+          const KEY = "torbox_remote_parsers_v1";
+          let inflight = null;
+          const normalize = (data) => {
+            const arr = Array.isArray(data) ? data : data && Array.isArray(data.parsers) ? data.parsers : [];
+            return arr.map((item, i) => {
+              const raw = typeof item === "string" ? item : item && item.url;
+              if (!raw || String(raw).length < 4) return null;
+              try {
+                const u = new URL(/^https?:\/\//i.test(raw) ? raw : "https://".concat(raw));
+                return {
+                  name: item && item.name ? String(item.name) : "Remote ".concat(i + 1),
+                  url: "".concat(u.host).concat(u.pathname.replace(/\/+$/, "")),
+                  key: item && item.key ? String(item.key) : ""
+                };
+              } catch (_) {
+                return null;
+              }
+            }).filter(Boolean);
+          };
+          const readCache = () => {
+            try {
+              const c = JSON.parse(Store.get(KEY, "null"));
+              return c && Array.isArray(c.list) ? c : null;
+            } catch (_) {
+              return null;
+            }
+          };
+          return {
+            async get() {
+              const cached = readCache();
+              if (cached && Date.now() - (Number(cached.ts) || 0) < REMOTE_PARSERS_TTL_MS) return cached.list;
+              if (!inflight) {
+                const bust = Math.floor(Date.now() / 36e5);
+                inflight = fetchJsonDirect("".concat(REMOTE_PARSERS_URL, "?t=").concat(bust), 4e3).then((data) => {
+                  const list = normalize(data);
+                  if (list.length) Store.set(KEY, JSON.stringify({
+                    ts: Date.now(),
+                    list
+                  }));
+                  return list.length ? list : null;
+                }).catch(() => null).then((r) => {
+                  inflight = null;
+                  return r;
+                });
+              }
+              const fresh = await inflight;
+              return fresh || cached && cached.list || [];
+            }
+          };
+        })();
         async function searchPublicTrackers(movie, signal) {
           const searchTitle = (movie.title || movie.name || "").trim();
           const searchOriginal = (movie.original_title || movie.original_name || "").trim();
@@ -9597,7 +9694,19 @@
               return null;
             }
           }).filter(Boolean);
-          const parsers = [...customParsers, ...PUBLIC_PARSERS];
+          let remoteParsers = [];
+          try {
+            remoteParsers = await RemoteParsers.get();
+          } catch (_) {
+            remoteParsers = [];
+          }
+          const seenParsers = {};
+          const parsers = [...customParsers, ...remoteParsers, ...PUBLIC_PARSERS].filter((parser) => {
+            const k = String(parser.url || "").toLowerCase();
+            if (!k || seenParsers[k]) return false;
+            seenParsers[k] = true;
+            return true;
+          });
           const parserAttempts = [];
           let selectedParser = null;
           const setParserTelemetry = (attempts, parserMeta) => {
@@ -9609,83 +9718,70 @@
               raw_count: parserMeta.raw_count
             } : null;
           };
-          const activeParsers = parsers.filter((parser) => !ParserHealth.isCoolingDown(parser.url));
-          const useCooldownAwarePass = activeParsers.length > 0;
-          const passParsers = useCooldownAwarePass ? activeParsers : parsers;
-          if (useCooldownAwarePass) {
-            parsers.filter((parser) => ParserHealth.isCoolingDown(parser.url)).forEach((parser) => {
-              const cooldownUntil = ParserHealth.getCooldownUntil(parser.url);
-              parserAttempts.push({
-                name: parser.name,
-                domain: parser.url,
-                elapsed_ms: 0,
-                status: "cooldown_skip",
-                raw_count: 0,
-                valid_count: 0,
-                invalid_count: 0,
-                cooldown_until: cooldownUntil ? new Date(cooldownUntil).toISOString() : null,
-                reason: "cooldown_active"
-              });
-            });
-          }
-          for (const p of passParsers) {
-            if (signal.aborted) break;
+          // One parser: direct request first (no dependency on the CORS proxy), then via proxy.
+          const tryParser = async (p, innerSignal) => {
             const qs = new URLSearchParams(qsCommon);
             if (p.key) qs.set("apikey", p.key);
             if (searchYear) qs.set("year", searchYear);
             const url = "https://".concat(p.url, "/api/v2.0/indexers/all/results?").concat(qs.toString());
-            const startedAt = Date.now();
-            try {
-              LOG("Parser try:", p.name, url);
-              const json = await request(url, {
+            const transports = [
+              ["direct", () => fetchJsonDirect(url, CONST.PUBLIC_PARSER_TIMEOUT_MS, innerSignal)],
+              ["proxy", () => request(url, {
                 method: "GET",
                 is_torbox_api: false,
                 timeoutMs: CONST.PUBLIC_PARSER_TIMEOUT_MS
-              }, signal);
-              const list = Array.isArray(json === null || json === void 0 ? void 0 : json.Results) ? json.Results : [];
-              const normalized = normalizeParserResults(list);
-              const attempt = {
-                name: p.name,
-                domain: p.url,
-                elapsed_ms: Date.now() - startedAt,
-                status: normalized.validCount > 0 ? "success" : normalized.rawCount > 0 ? "invalid_payload" : "empty",
-                raw_count: normalized.rawCount,
-                valid_count: normalized.validCount,
-                invalid_count: normalized.invalidCount,
-                cooldown_until: null,
-                reason: normalized.validCount > 0 ? "valid_hashes" : normalized.rawCount > 0 ? "no_valid_hashes" : "no_results"
-              };
-              parserAttempts.push(attempt);
-              LOG("Parser result:", p.name, {
-                raw: normalized.rawCount,
-                valid: normalized.validCount,
-                invalid: normalized.invalidCount,
-                status: attempt.status
-              });
-              if (normalized.validCount > 0) {
-                ParserHealth.markSuccess(p.url);
-                selectedParser = {
+              }, innerSignal)]
+            ];
+            let lastErr = null;
+            let lastVia = "";
+            const startedAt = Date.now();
+            for (const [via, run] of transports) {
+              if (innerSignal.aborted) return null;
+              try {
+                LOG("Parser try:", p.name, via, url);
+                const json = await run();
+                const list = Array.isArray(json && json.Results) ? json.Results : [];
+                const normalized = normalizeParserResults(list);
+                const attempt = {
                   name: p.name,
                   domain: p.url,
+                  via,
+                  elapsed_ms: Date.now() - startedAt,
+                  status: normalized.validCount > 0 ? "success" : normalized.rawCount > 0 ? "invalid_payload" : "empty",
+                  raw_count: normalized.rawCount,
                   valid_count: normalized.validCount,
-                  raw_count: normalized.rawCount
+                  invalid_count: normalized.invalidCount,
+                  cooldown_until: null,
+                  reason: normalized.validCount > 0 ? "valid_hashes" : normalized.rawCount > 0 ? "no_valid_hashes" : "no_results"
                 };
-                setParserTelemetry(parserAttempts, selectedParser);
-                return {
-                  parser: selectedParser,
-                  entriesByHash: normalized.entriesByHash,
-                  diagnostics: parserAttempts.slice()
-                };
+                parserAttempts.push(attempt);
+                LOG("Parser result:", p.name, via, attempt.status, normalized.validCount);
+                if (normalized.validCount > 0) {
+                  ParserHealth.markSuccess(p.url);
+                  return {
+                    parser: p,
+                    normalized
+                  };
+                }
+                if (attempt.status === "invalid_payload") {
+                  const health = ParserHealth.markFailure(p.url, attempt.status);
+                  attempt.cooldown_until = health && health.cooldownUntil ? new Date(health.cooldownUntil).toISOString() : null;
+                }
+                // Parser answered: it is alive, just nothing (usable) for this title.
+                return null;
+              } catch (e) {
+                if (innerSignal.aborted) return null;
+                lastErr = e;
+                lastVia = via;
+                LOG("Parser failed:", p.name, via, e && e.message || e);
               }
-              if (attempt.status === "invalid_payload") {
-                const health = ParserHealth.markFailure(p.url, attempt.status);
-                attempt.cooldown_until = health !== null && health !== void 0 && health.cooldownUntil ? new Date(health.cooldownUntil).toISOString() : null;
-              }
-            } catch (e) {
-              const failure = classifyParserFailure(e);
+            }
+            if (lastErr) {
+              const failure = classifyParserFailure(lastErr);
               const attempt = {
                 name: p.name,
                 domain: p.url,
+                via: lastVia,
                 elapsed_ms: Date.now() - startedAt,
                 status: failure.status,
                 raw_count: 0,
@@ -9697,22 +9793,74 @@
               };
               if (failure.cooldown) {
                 const health = ParserHealth.markFailure(p.url, failure.status);
-                attempt.cooldown_until = health !== null && health !== void 0 && health.cooldownUntil ? new Date(health.cooldownUntil).toISOString() : null;
+                attempt.cooldown_until = health && health.cooldownUntil ? new Date(health.cooldownUntil).toISOString() : null;
               }
               parserAttempts.push(attempt);
-              LOG("Parser failed:", p.name, e.message || e);
-            } finally {
-              setParserTelemetry(parserAttempts, selectedParser);
             }
+            return null;
+          };
+          // Query all parsers in parallel, take the first one with valid hashes.
+          const race = (list) => new Promise((resolve) => {
+            if (!list.length || signal && signal.aborted) return resolve(null);
+            const inner = new AbortController();
+            const onOuterAbort = () => inner.abort();
+            if (signal) signal.addEventListener("abort", onOuterAbort, {
+              once: true
+            });
+            let pending = list.length;
+            let done = false;
+            const finish = (value) => {
+              if (done) return;
+              done = true;
+              if (signal) signal.removeEventListener("abort", onOuterAbort);
+              if (value) inner.abort();
+              resolve(value);
+            };
+            list.forEach((p) => {
+              tryParser(p, inner.signal).catch(() => null).then((r) => {
+                if (r) return finish(r);
+                pending -= 1;
+                if (pending === 0) finish(null);
+              });
+            });
+          });
+          const activeParsers = parsers.filter((parser) => !ParserHealth.isCoolingDown(parser.url));
+          const coolingParsers = parsers.filter((parser) => ParserHealth.isCoolingDown(parser.url));
+          let result = await race(activeParsers);
+          // Safety net: if nothing worked, retry parsers that are in cooldown instead of giving up.
+          if (!result && coolingParsers.length && !(signal && signal.aborted)) {
+            LOG("Retrying parsers in cooldown:", coolingParsers.map((p) => p.url).join(", "));
+            result = await race(coolingParsers);
           }
-          const hadInvalidPayload = parserAttempts.some((attempt) => attempt.status === "invalid_payload");
+          if (result) {
+            selectedParser = {
+              name: result.parser.name,
+              domain: result.parser.url,
+              valid_count: result.normalized.validCount,
+              raw_count: result.normalized.rawCount
+            };
+            setParserTelemetry(parserAttempts, selectedParser);
+            return {
+              parser: selectedParser,
+              entriesByHash: result.normalized.entriesByHash,
+              diagnostics: parserAttempts.slice()
+            };
+          }
           setParserTelemetry(parserAttempts, selectedParser);
-          throw hadInvalidPayload ? {
+          if (signal && signal.aborted) throw {
+            type: "abort",
+            message: "aborted"
+          };
+          const hadInvalidPayload = parserAttempts.some((attempt) => attempt.status === "invalid_payload");
+          const allAnsweredEmpty = parserAttempts.length > 0 && parserAttempts.some((a) => a.status === "empty");
+          const summary = parserAttempts.map((a) => "".concat(a.domain, ": ").concat(a.status)).join(", ");
+          if (allAnsweredEmpty && !hadInvalidPayload) throw {
             type: "api",
-            message: translate("torbox_error_public_parsers_invalid")
-          } : {
+            message: translate("torbox_search_parser_empty").concat(summary ? " (".concat(summary, ")") : "")
+          };
+          throw {
             type: "api",
-            message: translate("torbox_error_public_parsers_empty")
+            message: translate(hadInvalidPayload ? "torbox_error_public_parsers_invalid" : "torbox_error_public_parsers_empty").concat(summary ? " (".concat(summary, ")") : "")
           };
         }
         async function checkCached(hashes, signal) {
